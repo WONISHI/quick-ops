@@ -13,6 +13,12 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
   public static inject = [ExtensionContextProvider, GitService];
 
   private _view?: vscode.WebviewView;
+  private _resolveGeneration = 0;
+  private _webviewBooted = false;
+  private _bootRetryCount = 0;
+  private _bootRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private _bootDisposable: vscode.Disposable | undefined;
+  private _editorListener: vscode.Disposable | undefined;
 
   private _isInternalOp = false;
   private _internalOpTimer: NodeJS.Timeout | null = null;
@@ -104,6 +110,17 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
   }
 
   public dispose(): void {
+    this._resolveGeneration += 1;
+    this._bootDisposable?.dispose();
+    this._bootDisposable = undefined;
+    this._editorListener?.dispose();
+    this._editorListener = undefined;
+
+    if (this._bootRetryTimer) {
+      clearTimeout(this._bootRetryTimer);
+      this._bootRetryTimer = undefined;
+    }
+
     this._view = undefined;
 
     this._gitWatchers.forEach((disposable) => {
@@ -672,7 +689,33 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async setupGitWatcher() {
+  private mountGitHtml(webviewView: vscode.WebviewView, isStale: () => boolean): Promise<boolean> {
+    return this.reactWebviewHtmlWorkflow.setWebviewViewHtml({
+      webviewView,
+      extensionUri: this._extensionUri,
+      routeName: GIT_WEBVIEW_ROUTES.main,
+      isStale,
+    });
+  }
+
+  private scheduleGitBootRetry(webviewView: vscode.WebviewView, isStale: () => boolean): void {
+    if (this._bootRetryTimer) {
+      clearTimeout(this._bootRetryTimer);
+    }
+
+    this._bootRetryTimer = setTimeout(() => {
+      this._bootRetryTimer = undefined;
+
+      if (this._webviewBooted || isStale() || !webviewView.visible || this._bootRetryCount >= 1) {
+        return;
+      }
+
+      this._bootRetryCount += 1;
+      void this.mountGitHtml(webviewView, isStale);
+    }, 1600);
+  }
+
+  private async setupGitWatcher(generation = this._resolveGeneration) {
     const gitExtension = vscode.extensions.getExtension('vscode.git');
 
     if (!gitExtension) return;
@@ -687,7 +730,7 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
 
     const gitApi = gitExtension.exports?.getAPI(1);
 
-    if (!gitApi) return;
+    if (!gitApi || generation !== this._resolveGeneration) return;
 
     const onStateChange = () => {
       if (this._isInternalOp) return;
@@ -737,23 +780,59 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, _token: vscode.CancellationToken): Promise<void> {
+  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, token: vscode.CancellationToken): Promise<void> {
+    const generation = ++this._resolveGeneration;
+    const previousView = this._view === webviewView ? undefined : this._view;
+
+    this._gitWatchers.forEach((disposable) => {
+      disposable.dispose();
+    });
+    this._gitWatchers = [];
     this._view = webviewView;
+    this._webviewBooted = false;
+    this._bootRetryCount = 0;
+    this._bootDisposable?.dispose();
+
+    if (this._bootRetryTimer) {
+      clearTimeout(this._bootRetryTimer);
+      this._bootRetryTimer = undefined;
+    }
 
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [this._extensionUri],
     };
 
-    webviewView.webview.html = await this.reactWebviewHtmlWorkflow.createReactWebviewHtml({
-      extensionUri: this._extensionUri,
-      webview: webviewView.webview,
-      routeName: GIT_WEBVIEW_ROUTES.main,
+    const isStale = () => generation !== this._resolveGeneration || token.isCancellationRequested || this._view !== webviewView;
+
+    this._bootDisposable = webviewView.webview.onDidReceiveMessage(() => {
+      this._webviewBooted = true;
     });
 
-    void this.setupGitWatcher();
+    const visibilityDisposable = webviewView.onDidChangeVisibility(() => {
+      if (!webviewView.visible || isStale() || this._webviewBooted) return;
 
-    const editorListener = vscode.window.onDidChangeActiveTextEditor((editor) => {
+      void this.mountGitHtml(webviewView, isStale);
+    });
+
+    const mounted = await this.mountGitHtml(webviewView, isStale);
+
+    if (!mounted || isStale()) {
+      visibilityDisposable.dispose();
+
+      if (this._view === webviewView && generation === this._resolveGeneration) {
+        this._view = previousView;
+      }
+
+      return;
+    }
+
+    this.scheduleGitBootRetry(webviewView, isStale);
+
+    void this.setupGitWatcher(generation);
+
+    this._editorListener?.dispose();
+    this._editorListener = vscode.window.onDidChangeActiveTextEditor((editor) => {
       if (editor && this._view && editor.document.uri.scheme === 'file') {
         const cwd = this.getWorkspaceRoot();
 
@@ -769,7 +848,14 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
     });
 
     webviewView.onDidDispose(() => {
-      editorListener.dispose();
+      visibilityDisposable.dispose();
+
+      if (this._view !== webviewView) {
+        return;
+      }
+
+      this._editorListener?.dispose();
+      this._editorListener = undefined;
 
       this._gitWatchers.forEach((d) => d.dispose());
       this._gitWatchers = [];
@@ -786,6 +872,8 @@ export class GitWebviewProvider implements vscode.WebviewViewProvider {
     });
 
     webviewView.webview.onDidReceiveMessage(async (msg) => {
+      this._webviewBooted = true;
+
       try {
         const command = msg.command || msg.type;
 

@@ -24,12 +24,45 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+interface ParcelWatchEvent {
+  path: string;
+  type: 'create' | 'update' | 'delete';
+}
+
+interface ParcelWatchSubscription {
+  unsubscribe(): Promise<void>;
+}
+
+const PARCEL_WATCH_IGNORE = [
+  '**/.git/**',
+  '**/.svn/**',
+  '**/.hg/**',
+  '**/node_modules/**',
+  '**/bower_components/**',
+  '**/.yarn/**',
+  '**/.pnpm-store/**',
+  '**/coverage/**',
+  '**/.next/**',
+  '**/.nuxt/**',
+  '**/.output/**',
+  '**/.cache/**',
+  '**/.turbo/**',
+  '**/.DS_Store',
+  '**/Thumbs.db',
+];
+
 export class RecentProjectsProvider implements vscode.WebviewViewProvider {
   public static inject = [ExtensionContextProvider, RecentProjectsService, GitVirtualContentProvider];
 
   public currentActivePath = '';
 
   private view?: vscode.WebviewView;
+  private resolveGeneration = 0;
+  private webviewBooted = false;
+  private bootRetryCount = 0;
+  private bootRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private resolveTimers: ReturnType<typeof setTimeout>[] = [];
+  private webviewDisposables: vscode.Disposable[] = [];
   private focusRootPath = '';
   private readonly focusLockStateKey = RECENT_PROJECTS_STORAGE_KEYS.focusLock;
 
@@ -80,7 +113,10 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
   private readonly pendingMetadataPaths = new Set<string>();
   private readonly pendingDirtyMetadataPaths = new Set<string>();
   private readonly pendingSearchContentChangedPaths = new Set<string>();
-  private readonly treeWatchers = new Map<string, vscode.FileSystemWatcher>();
+  private readonly treeWatchers = new Map<string, ParcelWatchSubscription>();
+  private readonly watchedExpandedDirs = new Map<string, vscode.Uri>();
+  private desiredWatchRootKeys = new Set<string>();
+  private treeWatchSession = 0;
   private readonly pendingWatchedTreeRefreshDirs = new Set<string>();
 
   private revealVisibleProjectPaths: string[] | undefined;
@@ -94,8 +130,12 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
     private readonly gitVirtualContentProvider: GitVirtualContentProvider,
   ) {}
 
-  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, _token: vscode.CancellationToken): Promise<void> {
+  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, token: vscode.CancellationToken): Promise<void> {
+    const generation = ++this.resolveGeneration;
+    this.clearWebviewSession();
     this.view = webviewView;
+    this.webviewBooted = false;
+    this.bootRetryCount = 0;
     void vscode.commands.executeCommand('setContext', RECENT_PROJECTS_CONTEXT_KEYS.focusMode, false);
 
     const context = this.extensionContextProvider.getContext();
@@ -105,76 +145,144 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [context.extensionUri],
     };
 
-    webviewView.webview.html = await this.reactWebviewHtmlWorkflow.createReactWebviewHtml({
-      extensionUri: context.extensionUri,
-      webview: webviewView.webview,
-      routeName: '/projects',
-    });
+    const isStale = () => generation !== this.resolveGeneration || token.isCancellationRequested || this.view !== webviewView;
 
-    webviewView.webview.onDidReceiveMessage(async (message) => {
-      try {
-        await this.handleMessage(message);
-      } catch (error) {
-        console.error('[RecentProjectsProvider] handleMessage failed:', error);
-        const errorMessage = this.toErrorMessage(error);
+    this.webviewDisposables.push(
+      webviewView.webview.onDidReceiveMessage(() => {
+        this.webviewBooted = true;
+      }),
+      webviewView.onDidChangeVisibility(() => {
+        if (!webviewView.visible || isStale() || this.webviewBooted) return;
 
-        if (message?.type === 'searchFileName') {
+        void this.mountRecentProjectsHtml(webviewView, context.extensionUri, isStale);
+      }),
+      webviewView.onDidDispose(() => {
+        if (this.view === webviewView) {
+          this.view = undefined;
+          this.syncTreeWatchers([]);
+          void vscode.commands.executeCommand('setContext', RECENT_PROJECTS_CONTEXT_KEYS.focusMode, false);
+        }
+      }),
+    );
+
+    this.webviewDisposables.push(
+      webviewView.webview.onDidReceiveMessage(async (message) => {
+        this.webviewBooted = true;
+        try {
+          await this.handleMessage(message);
+        } catch (error) {
+          console.error('[RecentProjectsProvider] handleMessage failed:', error);
+          const errorMessage = this.toErrorMessage(error);
+
+          if (message?.type === 'searchFileName') {
+            this.postMessage({
+              type: 'searchFileNameResult',
+              requestId: message?.requestId,
+              results: [],
+              data: [],
+              reset: true,
+              done: true,
+              error: errorMessage,
+            });
+            return;
+          }
+
+          if (message?.type === 'searchFolder' || message?.type === 'searchInFolder') {
+            this.postMessage({
+              type: 'searchFolderResult',
+              requestId: message?.requestId,
+              results: [],
+              data: [],
+              reset: true,
+              done: true,
+              totalMatches: 0,
+              error: errorMessage,
+            });
+            return;
+          }
+
           this.postMessage({
-            type: 'searchFileNameResult',
+            type: 'error',
             requestId: message?.requestId,
-            results: [],
-            data: [],
-            reset: true,
-            done: true,
             error: errorMessage,
           });
-          return;
         }
+      }),
+    );
 
-        if (message?.type === 'searchFolder' || message?.type === 'searchInFolder') {
-          this.postMessage({
-            type: 'searchFolderResult',
-            requestId: message?.requestId,
-            results: [],
-            data: [],
-            reset: true,
-            done: true,
-            totalMatches: 0,
-            error: errorMessage,
-          });
-          return;
-        }
+    const mounted = await this.mountRecentProjectsHtml(webviewView, context.extensionUri, isStale);
 
-        this.postMessage({
-          type: 'error',
-          requestId: message?.requestId,
-          error: errorMessage,
+    if (!mounted || isStale()) {
+      return;
+    }
+
+    this.scheduleWebviewBootRetry(webviewView, context.extensionUri, isStale);
+
+    this.resolveTimers.push(
+      setTimeout(() => {
+        if (isStale()) return;
+
+        void this.ensureCurrentWorkspaceInHistory().then(() => {
+          if (isStale()) return;
+
+          this.refresh(true);
+          this.syncActiveEditor();
+          void this.checkPendingFileOpen();
         });
-      }
-    });
+      }, 100),
+      setTimeout(() => {
+        if (isStale()) return;
 
-    webviewView.onDidDispose(() => {
-      if (this.view === webviewView) {
-        this.view = undefined;
-        this.syncTreeWatchers([]);
-        void vscode.commands.executeCommand('setContext', RECENT_PROJECTS_CONTEXT_KEYS.focusMode, false);
-      }
-    });
-
-    setTimeout(() => {
-      void this.ensureCurrentWorkspaceInHistory().then(() => {
         this.refresh(true);
-        this.syncActiveEditor();
-        void this.checkPendingFileOpen();
-      });
-    }, 100);
+      }, 500),
+    );
+  }
 
-    setTimeout(() => {
-      this.refresh(true);
-    }, 500);
+  private async mountRecentProjectsHtml(webviewView: vscode.WebviewView, extensionUri: vscode.Uri, isStale: () => boolean): Promise<boolean> {
+    return this.reactWebviewHtmlWorkflow.setWebviewViewHtml({
+      webviewView,
+      extensionUri,
+      routeName: '/projects',
+      isStale,
+    });
+  }
+
+  private scheduleWebviewBootRetry(webviewView: vscode.WebviewView, extensionUri: vscode.Uri, isStale: () => boolean): void {
+    if (this.bootRetryTimer) {
+      clearTimeout(this.bootRetryTimer);
+    }
+
+    this.bootRetryTimer = setTimeout(() => {
+      this.bootRetryTimer = undefined;
+
+      if (this.webviewBooted || isStale() || !webviewView.visible || this.bootRetryCount >= 1) {
+        return;
+      }
+
+      this.bootRetryCount += 1;
+      void this.mountRecentProjectsHtml(webviewView, extensionUri, isStale);
+    }, 1600);
+  }
+
+  private clearWebviewSession(): void {
+    this.webviewDisposables.forEach((disposable) => {
+      disposable.dispose();
+    });
+    this.webviewDisposables = [];
+
+    this.resolveTimers.forEach((timer) => {
+      clearTimeout(timer);
+    });
+    this.resolveTimers = [];
+
+    if (this.bootRetryTimer) {
+      clearTimeout(this.bootRetryTimer);
+      this.bootRetryTimer = undefined;
+    }
   }
 
   public dispose(): void {
+    this.clearWebviewSession();
     this.cancelActiveSearch();
 
     const timers = [this.statusSyncTimer, this.pathStatusSyncTimer, this.dirtyStatusSyncTimer, this.searchContentChangedTimer, this.watchedTreeRefreshTimer];
@@ -2776,7 +2884,7 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
   }
 
   private syncTreeWatchers(paths: unknown[]): void {
-    const nextWatchPathMap = new Map<string, vscode.Uri>();
+    const expandedDirs = new Map<string, vscode.Uri>();
 
     paths.forEach((item) => {
       if (typeof item !== 'string' || !item.trim()) return;
@@ -2790,57 +2898,119 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
 
       if (!key) return;
 
-      nextWatchPathMap.set(key, uri);
+      expandedDirs.set(key, uri);
     });
 
-    const minimizedWatchPathMap = this.minimizeWatchedTreePaths(nextWatchPathMap);
+    this.watchedExpandedDirs.clear();
+    expandedDirs.forEach((uri, key) => {
+      this.watchedExpandedDirs.set(key, uri);
+    });
 
-    for (const [key, watcher] of Array.from(this.treeWatchers.entries())) {
-      if (minimizedWatchPathMap.has(key)) continue;
+    const watchRoots = this.minimizeWatchedTreePaths(expandedDirs);
+    this.desiredWatchRootKeys = new Set(watchRoots.keys());
 
-      watcher.dispose();
+    for (const [key, subscription] of Array.from(this.treeWatchers.entries())) {
+      if (this.desiredWatchRootKeys.has(key)) continue;
+
       this.treeWatchers.delete(key);
+      void subscription.unsubscribe().catch((error) => {
+        console.warn('[RecentProjectsProvider] parcel watcher unsubscribe failed:', error);
+      });
     }
 
-    for (const [key, uri] of minimizedWatchPathMap.entries()) {
-      if (this.treeWatchers.has(key)) continue;
+    const session = ++this.treeWatchSession;
 
-      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(uri.fsPath, '*'), false, false, false);
-      const handleChange = (changedUri: vscode.Uri) => {
-        this.handleWatchedTreeFileChanged(changedUri);
-      };
+    watchRoots.forEach((uri, key) => {
+      if (this.treeWatchers.has(key)) return;
 
-      watcher.onDidCreate(handleChange);
-      watcher.onDidDelete(handleChange);
-      watcher.onDidChange(handleChange);
-
-      this.treeWatchers.set(key, watcher);
-    }
+      void this.subscribeTreeWatcher(key, uri, session);
+    });
   }
 
+  /**
+   * 只监听最外层已展开目录。
+   * @parcel/watcher 会递归收到子目录事件，嵌套目录不需要再单独订阅。
+   */
   private minimizeWatchedTreePaths(paths: Map<string, vscode.Uri>): Map<string, vscode.Uri> {
     const result = new Map<string, vscode.Uri>();
+    const entries = Array.from(paths.entries()).sort((left, right) => left[0].length - right[0].length);
 
-    Array.from(paths.entries()).forEach(([key, uri]) => {
-      result.set(key, uri);
+    entries.forEach(([key, uri]) => {
+      const covered = Array.from(result.keys()).some((parentKey) => {
+        return key === parentKey || key.startsWith(`${parentKey}/`);
+      });
+
+      if (!covered) {
+        result.set(key, uri);
+      }
     });
 
     return result;
   }
 
-  private handleWatchedTreeFileChanged(uri: vscode.Uri): void {
+  private async subscribeTreeWatcher(key: string, uri: vscode.Uri, session: number): Promise<void> {
+    try {
+      const parcelWatcher = require('@parcel/watcher') as {
+        subscribe: (
+          dir: string,
+          callback: (error: Error | null, events: ParcelWatchEvent[]) => void,
+          options?: { ignore?: string[] },
+        ) => Promise<ParcelWatchSubscription>;
+      };
+
+      const subscription = await parcelWatcher.subscribe(
+        uri.fsPath,
+        (error, events) => {
+          if (error) {
+            console.warn('[RecentProjectsProvider] parcel watcher error:', error);
+            return;
+          }
+
+          events.forEach((event) => {
+            this.handleWatchedTreeFileChanged(event.path);
+          });
+        },
+        {
+          ignore: PARCEL_WATCH_IGNORE,
+        },
+      );
+
+      if (session !== this.treeWatchSession || !this.desiredWatchRootKeys.has(key) || this.treeWatchers.has(key)) {
+        await subscription.unsubscribe();
+        return;
+      }
+
+      this.treeWatchers.set(key, subscription);
+    } catch (error) {
+      console.warn('[RecentProjectsProvider] parcel watcher subscribe failed:', uri.fsPath, error);
+    }
+  }
+
+  private handleWatchedTreeFileChanged(targetPath: string): void {
+    const uri = vscode.Uri.file(targetPath);
+
     if (uri.scheme !== 'file') return;
     if (this.shouldIgnoreWatchedTreePath(uri.fsPath)) return;
 
+    const changedKey = this.normalizeComparePath(uri.toString());
     const parentPath = vscode.Uri.file(path.dirname(uri.fsPath)).toString();
     const parentKey = this.normalizeComparePath(parentPath);
-    const isWatchedParent = Array.from(this.treeWatchers.keys()).some((watchPath) => {
-      return watchPath === parentKey;
-    });
 
-    if (!isWatchedParent) return;
+    /**
+     * 文件新增、删除、内容变化都刷新它所在的已展开目录。
+     * 系统有时只上报目录本身，所以目录路径命中已展开节点时也要刷新。
+     */
+    if (this.watchedExpandedDirs.has(changedKey)) {
+      this.queueWatchedTreeRefresh(uri.toString());
+    }
 
-    this.pendingWatchedTreeRefreshDirs.add(parentPath);
+    if (parentKey && this.watchedExpandedDirs.has(parentKey)) {
+      this.queueWatchedTreeRefresh(parentPath);
+    }
+  }
+
+  private queueWatchedTreeRefresh(dirPath: string): void {
+    this.pendingWatchedTreeRefreshDirs.add(dirPath);
 
     if (this.watchedTreeRefreshTimer) {
       clearTimeout(this.watchedTreeRefreshTimer);
@@ -2871,11 +3041,18 @@ export class RecentProjectsProvider implements vscode.WebviewViewProvider {
   }
 
   private disposeTreeWatchers(): void {
-    for (const watcher of this.treeWatchers.values()) {
-      watcher.dispose();
-    }
+    this.treeWatchSession += 1;
+    this.desiredWatchRootKeys.clear();
+    this.watchedExpandedDirs.clear();
 
+    const subscriptions = Array.from(this.treeWatchers.values());
     this.treeWatchers.clear();
+
+    subscriptions.forEach((subscription) => {
+      void subscription.unsubscribe().catch((error) => {
+        console.warn('[RecentProjectsProvider] parcel watcher unsubscribe failed:', error);
+      });
+    });
   }
 
   private shouldIgnoreWatchedTreePath(fsPath: string): boolean {

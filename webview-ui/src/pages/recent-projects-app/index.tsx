@@ -87,6 +87,8 @@ export default function RecentProjectsApp() {
   const [isFocusLocked, setIsFocusLocked] = useState(false);
   const [focusRootPath, setFocusRootPath] = useState('');
   const [focusRootName, setFocusRootName] = useState('');
+  const focusRootPathRef = useRef('');
+  const focusRootNameRef = useRef('');
 
   const [lastOpenedPath, setLastOpenedPath] = useState('');
 
@@ -364,10 +366,6 @@ export default function RecentProjectsApp() {
   useEffect(() => {
     folderSearchResultsRef.current = folderSearchResults;
   }, [folderSearchResults]);
-
-  useEffect(() => {
-    isFocusModeRef.current = isFocusMode;
-  }, [isFocusMode]);
 
   useEffect(() => {
     vscode.postMessage({
@@ -943,8 +941,11 @@ export default function RecentProjectsApp() {
   };
 
   const getProjectNameByPath = (pathValue: string) => {
-    if (isFocusMode && focusRootPath && isPathInside(pathValue, focusRootPath)) {
-      return focusRootName || getFallbackProjectName(focusRootPath);
+    const activeFocusRootPath = focusRootPathRef.current;
+    const activeFocusRootName = focusRootNameRef.current;
+
+    if (isFocusModeRef.current && activeFocusRootPath && isPathInside(pathValue, activeFocusRootPath)) {
+      return activeFocusRootName || getFallbackProjectName(activeFocusRootPath);
     }
 
     const currentWorkspaceValue = currentWorkspaceRef.current;
@@ -1015,6 +1016,19 @@ export default function RecentProjectsApp() {
       isActiveProject: true,
     };
 
+    /**
+     * 进入专注模式后会立刻发起 readFocusDir。
+     * 必须先同步更新 ref，避免异步 setState 尚未提交时，
+     * 已返回的 readDirResult 被旧闭包里的 isFocusMode=false 误丢弃，
+     * 从而导致目录树一直停留在「正在读取目录...」。
+     */
+    isSearchModeRef.current = true;
+    isFocusModeRef.current = true;
+    isFocusLockedRef.current = !!options?.locked;
+    focusRootPathRef.current = targetPath;
+    focusRootNameRef.current = title;
+    searchTargetProjectRef.current = nextSearchTargetProject;
+
     setSearchTargetProject(nextSearchTargetProject);
     setIsSearchMode(true);
     setIsFocusMode(true);
@@ -1031,6 +1045,7 @@ export default function RecentProjectsApp() {
     setExpandedPaths((prev) => {
       const next = new Set(prev);
       next.add(targetPath);
+      expandedPathsRef.current = next;
       return next;
     });
 
@@ -1380,9 +1395,9 @@ export default function RecentProjectsApp() {
         setIsFocusLocked(false);
         exitSearchOrFocusMode();
       } else if (msg.type === 'collapseAllDirs') {
-        if (isFocusMode && focusRootPath) {
-          const targetPath = focusRootPath;
-          const targetTitle = focusRootName || getProjectNameByPath(targetPath) || '当前项目';
+        if (isFocusModeRef.current && focusRootPathRef.current) {
+          const targetPath = focusRootPathRef.current;
+          const targetTitle = focusRootNameRef.current || getProjectNameByPath(targetPath) || '当前项目';
           const nextExpandedPaths = new Set([targetPath]);
           const nextLoadingPaths = new Set([targetPath]);
 
@@ -1438,6 +1453,7 @@ export default function RecentProjectsApp() {
         const pathKey = msg.fsPath as string;
         const children = (msg.children as DirChild[]) || [];
         const focusOnly = !!msg.focusOnly;
+        const activeFocusRootPath = focusRootPathRef.current;
 
         setLoadingPaths((prev) => {
           const n = new Set(prev);
@@ -1445,8 +1461,14 @@ export default function RecentProjectsApp() {
           return n;
         });
 
+        /**
+         * focusOnly 结果只在仍处于对应专注模式时写入。
+         * 这里必须读 ref，而不是 effect 闭包里的旧 isFocusMode / focusRootPath：
+         * 打开项目自动进入专注模式时，readFocusDir 常在 setState 提交前返回，
+         * 旧闭包会把结果丢掉，界面就会一直停在「正在读取目录...」。
+         */
         if (focusOnly) {
-          if (!isFocusMode || !focusRootPath || !isPathInside(pathKey, focusRootPath)) {
+          if (!isFocusModeRef.current || !activeFocusRootPath || !isPathInside(pathKey, activeFocusRootPath)) {
             return;
           }
 
@@ -1725,13 +1747,14 @@ export default function RecentProjectsApp() {
       } else if (msg.type === 'refreshExpandedDirs') {
         requestSilentFolderSearchRefresh();
 
+        const activeFocusRootPath = focusRootPathRef.current;
         const candidatePaths = Array.from(
-          new Set([...(isFocusMode && focusRootPath ? [focusRootPath] : []), ...Array.from(expandedPathsRef.current)]),
+          new Set([...(isFocusModeRef.current && activeFocusRootPath ? [activeFocusRootPath] : []), ...Array.from(expandedPathsRef.current)]),
         );
         const expandedList = candidatePaths.filter((itemPath) => {
           if (!itemPath) return false;
 
-          const isFocusRoot = isFocusMode && focusRootPath && isSameTreePath(itemPath, focusRootPath);
+          const isFocusRoot = isFocusModeRef.current && activeFocusRootPath && isSameTreePath(itemPath, activeFocusRootPath);
 
           if (isFocusRoot) {
             return true;
@@ -1929,7 +1952,7 @@ export default function RecentProjectsApp() {
       window.removeEventListener('click', handleClickOutside);
       window.removeEventListener('blur', handleClickOutside);
     };
-    // 焦点根目录变化时重新绑定，确保消息处理读取当前焦点状态。
+    // 目录读取结果通过 ref 判断专注模式，避免旧闭包把 readFocusDir 结果丢掉。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusRootPath, focusRootName, isFocusMode]);
 
@@ -2549,7 +2572,8 @@ export default function RecentProjectsApp() {
   };
 
   function requestReadDir(pathValue: string, projectName: string, forceRefresh: boolean = false) {
-    const focusOnly = isFocusMode && !!focusRootPath && isPathInside(pathValue, focusRootPath);
+    const activeFocusRootPath = focusRootPathRef.current;
+    const focusOnly = isFocusModeRef.current && !!activeFocusRootPath && isPathInside(pathValue, activeFocusRootPath);
 
     vscode.postMessage({
       type: focusOnly ? 'readFocusDir' : 'readDir',
@@ -3935,13 +3959,19 @@ export default function RecentProjectsApp() {
          */
         if (!searchReturnStateRef.current) {
           searchReturnStateRef.current = {
-            isFocusMode,
-            isFocusLocked,
-            focusRootPath,
-            focusRootName,
-            searchTargetProject,
+            isFocusMode: isFocusModeRef.current,
+            isFocusLocked: isFocusLockedRef.current,
+            focusRootPath: focusRootPathRef.current,
+            focusRootName: focusRootNameRef.current,
+            searchTargetProject: searchTargetProjectRef.current,
           };
         }
+
+        isSearchModeRef.current = true;
+        isFocusModeRef.current = false;
+        focusRootPathRef.current = '';
+        focusRootNameRef.current = '';
+        searchTargetProjectRef.current = payload;
 
         setSearchTargetProject(payload);
         setIsSearchMode(true);
@@ -4005,6 +4035,13 @@ export default function RecentProjectsApp() {
     if (searchReturnState) {
       searchReturnStateRef.current = null;
 
+      isSearchModeRef.current = searchReturnState.isFocusMode;
+      isFocusModeRef.current = searchReturnState.isFocusMode;
+      isFocusLockedRef.current = searchReturnState.isFocusLocked;
+      focusRootPathRef.current = searchReturnState.focusRootPath;
+      focusRootNameRef.current = searchReturnState.focusRootName;
+      searchTargetProjectRef.current = searchReturnState.searchTargetProject;
+
       setIsSearchMode(searchReturnState.isFocusMode);
       setIsFocusMode(searchReturnState.isFocusMode);
       setIsFocusLocked(searchReturnState.isFocusLocked);
@@ -4023,7 +4060,14 @@ export default function RecentProjectsApp() {
     }
 
     const exitingFocusMode = isFocusModeRef.current;
-    const exitingFocusRootPath = focusRootPath;
+    const exitingFocusRootPath = focusRootPathRef.current;
+
+    isSearchModeRef.current = false;
+    isFocusModeRef.current = false;
+    isFocusLockedRef.current = false;
+    focusRootPathRef.current = '';
+    focusRootNameRef.current = '';
+    searchTargetProjectRef.current = null;
 
     setIsSearchMode(false);
     setIsFocusMode(false);

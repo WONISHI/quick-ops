@@ -96,6 +96,11 @@ module.exports = (_env, argv = {}) => {
       bufferutil: 'bufferutil',
       '@commitlint/config-conventional': '@commitlint/config-conventional',
       'utf-8-validate': 'utf-8-validate',
+      /**
+       * 带原生绑定，不能打进 extension.js。
+       * 运行时从扩展目录的 node_modules 加载。
+       */
+      '@parcel/watcher': 'commonjs @parcel/watcher',
     },
 
     cache: {

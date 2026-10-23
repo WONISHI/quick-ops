@@ -59,6 +59,45 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
   }
 
   /**
+   * @description 把 React 页面挂到侧栏 Webview。
+   *
+   * 打开项目时 VS Code 可能连续 resolve 同一个视图，前一次的 CancellationToken 会被取消。
+   * 取消之后再写 webview.html，资源 URI 已经失效，资源管理器和 Git 视图会一起变成白屏。
+   */
+  public async setWebviewViewHtml(options: {
+    webviewView: vscode.WebviewView;
+    token?: vscode.CancellationToken;
+    extensionUri: vscode.Uri;
+    routeName: string;
+    isStale?: () => boolean;
+  }): Promise<boolean> {
+    const { webviewView, token, extensionUri, routeName, isStale } = options;
+
+    if (token?.isCancellationRequested || isStale?.()) {
+      return false;
+    }
+
+    let html: string;
+
+    try {
+      html = await this.createReactWebviewHtml({
+        extensionUri,
+        webview: webviewView.webview,
+        routeName,
+      });
+    } catch (error) {
+      html = this.createFailureHtml(error);
+    }
+
+    if (token?.isCancellationRequested || isStale?.()) {
+      return false;
+    }
+
+    webviewView.webview.html = html;
+    return true;
+  }
+
+  /**
    * @description 创建 React Webview HTML
    */
   public async createReactWebviewHtml(options: ReactWebviewHtmlCreateOptions): Promise<string> {
@@ -69,10 +108,10 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
     const exists = await this.exists(indexUri);
 
     if (!exists) {
-      return `<h1>React UI build not found. Please run 'npm run build:ui' in webview-ui folder</h1>`;
+      return this.createFailureHtml('React UI build not found. Please run npm run build:ui in webview-ui folder');
     }
 
-    let html = await this.readTextFile(indexUri);
+    let html = await this.readTextFileWithRetry(indexUri);
 
     html = this.rewriteResourcePaths({
       html,
@@ -82,6 +121,7 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
     });
 
     html = this.injectRoute(html, routeName);
+    html = this.applyWebviewSecurityPolicy(html, webview);
 
     return html;
   }
@@ -120,6 +160,30 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
   }
 
   /**
+   * 打开工作区的瞬间，扩展目录的文件读取可能短暂失败。
+   * 失败就让 resolveWebviewView 抛掉的话，侧栏 HTML 不会被写入，视图保持白屏。
+   */
+  private async readTextFileWithRetry(uri: vscode.Uri): Promise<string> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await this.readTextFile(uri);
+      } catch (error) {
+        lastError = error;
+
+        if (attempt < 2) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 120 * (attempt + 1));
+          });
+        }
+      }
+    }
+
+    throw lastError;
+  }
+
+  /**
    * @description 重写 html 里面的 href/src 路径
    */
   private rewriteResourcePaths(options: { html: string; extensionUri: vscode.Uri; webview: vscode.Webview; distDir: string[] }): string {
@@ -152,6 +216,77 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
     }
 
     return `${scriptInjection}\n${html}`;
+  }
+
+  /**
+   * 构建产物里的 import map 写的是占位 nonce。
+   * 不换成真实 nonce、也不声明 CSP 时，打开项目后脚本会偶发被 webview 拦住，页面停在白屏。
+   */
+  private applyWebviewSecurityPolicy(html: string, webview: vscode.Webview): string {
+    const nonce = this.createNonce();
+    let securedHtml = html.split('__QUICK_OPS_NONCE__').join(nonce);
+
+    securedHtml = securedHtml.replace(/<script\b([^>]*)>/gi, (match, attrs: string) => {
+      if (/\snonce\s*=/.test(attrs)) {
+        return match;
+      }
+
+      return `<script${attrs} nonce="${nonce}">`;
+    });
+
+    const csp = [
+      "default-src 'none'",
+      `img-src ${webview.cspSource} https: data: blob:`,
+      `media-src ${webview.cspSource} https: data: blob:`,
+      `font-src ${webview.cspSource} https: data:`,
+      `style-src ${webview.cspSource} 'unsafe-inline' https:`,
+      `script-src 'nonce-${nonce}' 'unsafe-eval' 'wasm-unsafe-eval' ${webview.cspSource} https://esm.sh https://*.esm.sh https://cdn.sheetjs.com https://cdn.jsdelivr.net`,
+      `connect-src ${webview.cspSource} https: ws: wss:`,
+      `worker-src ${webview.cspSource} blob: https://cdn.jsdelivr.net`,
+      'frame-src http: https: data: blob:',
+    ].join('; ');
+
+    const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+
+    if (securedHtml.includes('<head>')) {
+      return securedHtml.replace('<head>', `<head>${meta}`);
+    }
+
+    return `${meta}${securedHtml}`;
+  }
+
+  private createNonce(): string {
+    return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+  }
+
+  private createFailureHtml(error: unknown): string {
+    const message = error instanceof Error ? error.message : String(error || '未知错误');
+    const escapedMessage = message.replace(/[&<>"']/g, (char) => {
+      switch (char) {
+        case '&':
+          return '&amp;';
+        case '<':
+          return '&lt;';
+        case '>':
+          return '&gt;';
+        case '"':
+          return '&quot;';
+        default:
+          return '&#39;';
+      }
+    });
+
+    return `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+  </head>
+  <body style="margin:0;padding:16px;color:var(--vscode-foreground);background:var(--vscode-editor-background);font-family:var(--vscode-font-family);font-size:13px;">
+    <p>界面加载失败，请重新打开该视图或重载窗口。</p>
+    <p style="opacity:.75;word-break:break-word;">${escapedMessage}</p>
+  </body>
+</html>`;
   }
 
   /**
