@@ -25,6 +25,8 @@ import '@vscode/codicons/dist/codicon.css';
 
 const initialRoute = (window as any).__ROUTE__ || '/';
 
+(window as any).__QUICK_OPS_BOOTED__ = true;
+
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
     <MemoryRouter initialEntries={[initialRoute]}>

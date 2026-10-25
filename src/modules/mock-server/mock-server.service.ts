@@ -40,7 +40,7 @@ export class MockServerService implements vscode.WebviewViewProvider {
     this.yamlStore = new MockYamlStore(configurationService);
   }
 
-  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, _token: vscode.CancellationToken): Promise<void> {
+  public async resolveWebviewView(webviewView: vscode.WebviewView, _context: vscode.WebviewViewResolveContext, token: vscode.CancellationToken): Promise<void> {
     this.view = webviewView;
 
     const extensionUri = this.extensionContextProvider.extensionUri;
@@ -50,11 +50,17 @@ export class MockServerService implements vscode.WebviewViewProvider {
       localResourceRoots: [extensionUri],
     };
 
-    webviewView.webview.html = await this.reactWebviewHtmlWorkflow.createReactWebviewHtml({
+    const mounted = await this.reactWebviewHtmlWorkflow.setWebviewViewHtml({
+      webviewView,
+      token,
       extensionUri,
-      webview: webviewView.webview,
       routeName: '/mock',
+      isStale: () => token.isCancellationRequested || this.view !== webviewView,
     });
+
+    if (!mounted) {
+      return;
+    }
 
     webviewView.webview.onDidReceiveMessage(async (data) => {
       await this.handleMessage(data, webviewView.webview);

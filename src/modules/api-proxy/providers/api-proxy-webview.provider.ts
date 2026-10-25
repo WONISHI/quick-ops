@@ -62,7 +62,7 @@ export class ApiProxyWebviewProvider implements vscode.WebviewViewProvider, vsco
     this.registerProxyEvents();
   }
 
-  public async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
+  public async resolveWebviewView(webviewView: vscode.WebviewView, _context?: vscode.WebviewViewResolveContext, token?: vscode.CancellationToken): Promise<void> {
     const context = this.extensionContextProvider.getContext();
     this.view = webviewView;
 
@@ -71,11 +71,17 @@ export class ApiProxyWebviewProvider implements vscode.WebviewViewProvider, vsco
       localResourceRoots: [context.extensionUri],
     };
 
-    webviewView.webview.html = await this.reactWebviewHtmlWorkflow.createReactWebviewHtml({
+    const mounted = await this.reactWebviewHtmlWorkflow.setWebviewViewHtml({
+      webviewView,
+      token,
       extensionUri: context.extensionUri,
-      webview: webviewView.webview,
       routeName: API_PROXY_LIST_WEBVIEW_ROUTE,
+      isStale: () => Boolean(token?.isCancellationRequested) || this.view !== webviewView,
     });
+
+    if (!mounted) {
+      return;
+    }
 
     this.disposables.push(
       webviewView.webview.onDidReceiveMessage(async (message: ApiProxyWebviewAction) => {

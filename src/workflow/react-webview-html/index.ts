@@ -206,10 +206,35 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
   }
 
   /**
-   * @description 注入 React Webview 路由
+   * @description 注入 React Webview 路由，以及启动失败兜底提示
    */
   private injectRoute(html: string, routeName: string): string {
-    const scriptInjection = `<script>window.__ROUTE__ = ${JSON.stringify(routeName)};</script>`;
+    const scriptInjection = `
+<script>
+window.__ROUTE__ = ${JSON.stringify(routeName)};
+window.__QUICK_OPS_BOOTED__ = false;
+window.addEventListener('error', function (event) {
+  if (event && event.target && event.target.tagName === 'SCRIPT') {
+    window.__QUICK_OPS_BOOT_ERROR__ = '脚本加载失败';
+  }
+});
+window.addEventListener('unhandledrejection', function () {
+  window.__QUICK_OPS_BOOT_ERROR__ = window.__QUICK_OPS_BOOT_ERROR__ || '模块初始化失败';
+});
+setTimeout(function () {
+  var root = document.getElementById('root');
+  if (!root || root.childNodes.length > 0 || window.__QUICK_OPS_BOOTED__) {
+    return;
+  }
+
+  root.innerHTML = ''
+    + '<div style="padding:16px;color:var(--vscode-foreground);font-family:var(--vscode-font-family);font-size:13px;line-height:1.5;">'
+    + '<p style="margin:0 0 8px;">界面未能启动。</p>'
+    + '<p style="margin:0;opacity:.75;">请执行“开发人员: 重新加载窗口”，或切换一次侧栏视图后再试。</p>'
+    + (window.__QUICK_OPS_BOOT_ERROR__ ? '<p style="margin:8px 0 0;opacity:.75;word-break:break-word;">' + window.__QUICK_OPS_BOOT_ERROR__ + '</p>' : '')
+    + '</div>';
+}, 4000);
+</script>`;
 
     if (html.includes('</head>')) {
       return html.replace('</head>', `${scriptInjection}\n</head>`);
@@ -219,8 +244,8 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
   }
 
   /**
-   * 构建产物里的 import map 写的是占位 nonce。
-   * 不换成真实 nonce、也不声明 CSP 时，打开项目后脚本会偶发被 webview 拦住，页面停在白屏。
+   * 依赖已本地打包，CSP 以扩展资源为主。
+   * 仍放行少量 CDN，供 PDF worker / Vditor 资源使用。
    */
   private applyWebviewSecurityPolicy(html: string, webview: vscode.Webview): string {
     const nonce = this.createNonce();
@@ -240,7 +265,7 @@ export default class ReactWebviewHtmlWorkflow implements ETIRuntime {
       `media-src ${webview.cspSource} https: data: blob:`,
       `font-src ${webview.cspSource} https: data:`,
       `style-src ${webview.cspSource} 'unsafe-inline' https:`,
-      `script-src 'nonce-${nonce}' 'unsafe-eval' 'wasm-unsafe-eval' ${webview.cspSource} https://esm.sh https://*.esm.sh https://cdn.sheetjs.com https://cdn.jsdelivr.net`,
+      `script-src 'nonce-${nonce}' ${webview.cspSource} https://cdn.jsdelivr.net`,
       `connect-src ${webview.cspSource} https: ws: wss:`,
       `worker-src ${webview.cspSource} blob: https://cdn.jsdelivr.net`,
       'frame-src http: https: data: blob:',
