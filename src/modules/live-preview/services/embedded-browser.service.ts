@@ -5,7 +5,6 @@ import * as vscode from 'vscode';
 import { ExtensionContextProvider } from '@common/providers/extension-context.provider';
 import { LocalProxyServerService } from '@modules/live-preview/services/local-proxy-server.service';
 import type { Browser, CDPSession, Page } from 'puppeteer-core';
-import puppeteer from 'puppeteer-core';
 
 interface BrowserFramePayload {
   data: string;
@@ -1787,6 +1786,7 @@ export class EmbeddedBrowserService extends EventEmitter {
       }
 
       const launchBrowser = async (userDataDirName: string) => {
+        const { default: puppeteer } = await import('puppeteer-core');
         return puppeteer.launch({
           executablePath: chromePath,
           headless: true,

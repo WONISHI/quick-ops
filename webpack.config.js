@@ -29,19 +29,6 @@ module.exports = (_env, argv = {}) => {
       resourceRegExp:
         /^(atpl|bracket-template|dot|dust|eco|ect|haml|hamlet|haml-coffee|hogan\.js|htmling|jade|jazz|jqtpl|just|liquor|marko|mote|mustache|nunjucks|plates|pug|qejs|ractive|razor-tmpl|react|react-dom|react-dom\/server|slm|squirrelly|swig|swig-templates|teacup|teacup\/lib\/express|templayed|then-jade|then-pug|toffee|twig|twing|tinyliquid|liquid-node|dustjs-helpers|dustjs-linkedin|ejs|hamljs|handlebars|babel-core|coffee-script|underscore|vash|velocityjs|walrus|whiskers|arc-templates\/dist\/es5|kerberos|proxy-agent)$/,
     }),
-
-    /**
-     * 将所有异步 Chunk 合并到 extension.js。
-     *
-     * 最终不会再生成：
-     * 353.js
-     * 461.js
-     * vendors-xxx.js
-     * node_modules_xxx.js
-     */
-    new webpack.optimize.LimitChunkCountPlugin({
-      maxChunks: 1,
-    }),
   ];
 
   if (isAnalyze) {
@@ -72,6 +59,7 @@ module.exports = (_env, argv = {}) => {
       path: path.resolve(__dirname, 'dist'),
 
       filename: '[name].js',
+      chunkFilename: 'chunks/[name].[contenthash:8].js',
 
       libraryTarget: 'commonjs',
 
@@ -158,6 +146,8 @@ module.exports = (_env, argv = {}) => {
 
               options: {
                 transpileOnly: true,
+                // 保留 import()，让 webpack 真正生成按需加载的 Chunk。
+                compilerOptions: { module: 'esnext', moduleResolution: 'node' },
               },
             },
           ],

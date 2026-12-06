@@ -920,3 +920,8 @@
 .file-status-c {
   color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b) !important;
 }
+
+/* 专注树使用资源管理器布局，列表行延伸到侧栏边缘。 */
+.focus-results-view {
+  padding: 0;
+}

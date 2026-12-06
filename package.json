@@ -253,24 +253,28 @@
       "quickOps-view-container": [
         {
           "id": "quickOps.mockView",
+          "visibility": "hidden",
           "name": "Mock服务管理器",
           "icon": "$(server)",
           "type": "webview"
         },
         {
           "id": "quickOpsApiProxyList",
+          "visibility": "hidden",
           "name": "接口代理",
           "type": "webview",
           "icon": "$(symbol-interface)"
         },
         {
           "id": "quickOps.recentProjectsView",
+          "visibility": "visible",
           "name": "项目资源管理器",
           "type": "webview",
           "icon": "$(history)"
         },
         {
           "id": "quickOps.gitView",
+          "visibility": "collapsed",
           "name": "Git 管理器",
           "type": "webview",
           "icon": "$(source-control)"

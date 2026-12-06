@@ -3,7 +3,6 @@ import * as path from 'path';
 import { TextDecoder } from 'util';
 import { ConfigurationService } from '@common/services/configuration.service';
 import { EditorContextService } from '@common/services/editor-context.service';
-import { AstParser } from '@modules/project-export/project-export.util';
 import type { ExportState, ParseResult } from '@common/types/common.service.type';
 
 export class ProjectExportService {
@@ -176,6 +175,7 @@ export class ProjectExportService {
       const content = new TextDecoder('utf-8').decode(contentBytes);
       const fileKey = fullUri.toString();
 
+      const { AstParser } = await import('./project-export.util');
       parseResult = AstParser.parseExports(fileKey, content);
       vueName = AstParser.parseVueComponentName(fileKey, content);
     } catch (error) {

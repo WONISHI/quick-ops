@@ -6,6 +6,7 @@ import type { UIAttribute, UIComponent, UILibraryGroup } from '@modules/componen
 export class ComponentIntellisenseService {
   public static inject = [ExtensionContextProvider, WorkspaceContextService];
 
+  private initPromise: Promise<void> | undefined;
   private components: UIComponent[] = [];
   private tagToComponentMap = new Map<string, UIComponent>();
 
@@ -15,8 +16,17 @@ export class ComponentIntellisenseService {
   ) {}
 
   public async init(): Promise<void> {
-    await this.workspaceContextService.waitUntilReady();
-    await this.reload();
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.workspaceContextService.waitUntilReady();
+        await this.reload();
+      })().catch((error) => {
+        this.initPromise = undefined;
+        throw error;
+      });
+    }
+
+    await this.initPromise;
   }
 
   public async reload(): Promise<void> {

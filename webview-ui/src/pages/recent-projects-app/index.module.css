@@ -169,6 +169,62 @@ body {
   min-height: 100%;
 }
 
+/* 与 VS Code 资源管理器保持一致的紧凑树行。 */
+.focus-tree-wrapper {
+  font-family: var(--vscode-font-family);
+  font-size: 13px;
+  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+}
+
+.focus-tree-wrapper .sub-item {
+  height: 22px;
+  min-height: 22px;
+  padding-right: 12px;
+  padding-left: 8px;
+  cursor: default;
+}
+
+.focus-tree-wrapper .sub-item:hover {
+  background-color: var(--vscode-list-hoverBackground);
+  color: var(--vscode-list-hoverForeground, inherit);
+}
+
+.focus-tree-wrapper .sub-name {
+  opacity: 1;
+}
+
+.focus-tree-wrapper .sub-icon {
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  transform: none;
+}
+
+.focus-tree-wrapper .tree-chevron,
+.focus-tree-wrapper .chevron-placeholder {
+  width: 16px;
+  margin-right: 2px;
+  opacity: 1;
+}
+
+.focus-tree-wrapper .chevron-icon {
+  font-size: 10px;
+}
+
+.focus-tree-wrapper .sub-item.selected {
+  background-color: var(--vscode-list-inactiveSelectionBackground) !important;
+  color: var(--vscode-list-inactiveSelectionForeground, var(--vscode-foreground)) !important;
+}
+
+.focus-tree-wrapper:focus-within .sub-item.selected {
+  background-color: var(--vscode-list-activeSelectionBackground) !important;
+  color: var(--vscode-list-activeSelectionForeground) !important;
+}
+
+.focus-tree-wrapper .sub-item.selected .tree-chevron {
+  color: inherit !important;
+}
+
 .root-drop-spacer {
   flex: 1;
   min-height: 24px;

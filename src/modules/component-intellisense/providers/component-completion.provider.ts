@@ -7,7 +7,8 @@ export class ComponentCompletionProvider implements vscode.CompletionItemProvide
 
   constructor(private readonly componentIntellisenseService: ComponentIntellisenseService) {}
 
-  public provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
+  public async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[] | undefined> {
+    await this.componentIntellisenseService.init();
     const lineTextBeforeCursor = document.lineAt(position.line).text.substring(0, position.character);
 
     const startLine = Math.max(0, position.line - 15);
@@ -55,7 +56,8 @@ export class ComponentCompletionProvider implements vscode.CompletionItemProvide
     return completionItems;
   }
 
-  public provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
+  public async provideHover(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.Hover | undefined> {
+    await this.componentIntellisenseService.init();
     const wordRange = document.getWordRangeAtPosition(position, /[@#]?[\w:-]+/);
 
     if (!wordRange) return undefined;

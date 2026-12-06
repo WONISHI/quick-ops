@@ -308,6 +308,7 @@ export default function RecentProjectsApp() {
   const hasFocusSearchQueryRef = useRef(false);
   const isFocusModeRef = useRef(false);
   const isFocusLockedRef = useRef(false);
+  const hasInitializedDefaultFocusRef = useRef(false);
 
   /**
    * 右键“查找文件内容”是临时搜索页。
@@ -1317,15 +1318,23 @@ export default function RecentProjectsApp() {
           setSelectedPath(activeFilePath);
         }
 
-        if (focusLock?.enabled && focusLock.active && currentWorkspaceValue?.fsPath) {
-          setIsFocusLocked(true);
+        const isLockedWorkspace = !!(focusLock?.enabled && focusLock.active);
+        // 只在首次收到当前项目时默认进入，手动返回后刷新列表不会重新进入。
+        const shouldEnterDefaultFocus = !hasInitializedDefaultFocusRef.current && !!currentWorkspaceValue?.fsPath;
+
+        if (currentWorkspaceValue?.fsPath) {
+          hasInitializedDefaultFocusRef.current = true;
+        }
+
+        if ((isLockedWorkspace || shouldEnterDefaultFocus) && currentWorkspaceValue?.fsPath) {
+          setIsFocusLocked(isLockedWorkspace);
 
           if (!isFocusModeRef.current && !searchReturnStateRef.current) {
             enterFocusMode(
               {
                 path: currentWorkspaceValue.fsPath,
-                name: focusLock.name || currentWorkspaceValue.name,
-                projectName: focusLock.name || currentWorkspaceValue.name,
+                name: (isLockedWorkspace && focusLock?.name) || currentWorkspaceValue.name,
+                projectName: (isLockedWorkspace && focusLock?.name) || currentWorkspaceValue.name,
                 originalName: currentWorkspaceValue.name,
                 customName: currentWorkspaceValue.customName,
                 isActiveProject: true,
@@ -1333,8 +1342,8 @@ export default function RecentProjectsApp() {
               },
               {
                 targetPath: currentWorkspaceValue.fsPath,
-                title: focusLock.name || currentWorkspaceValue.customName || currentWorkspaceValue.name || '当前项目',
-                locked: true,
+                title: (isLockedWorkspace && focusLock?.name) || currentWorkspaceValue.customName || currentWorkspaceValue.name || '当前项目',
+                locked: isLockedWorkspace,
               },
             );
           }
@@ -1453,7 +1462,12 @@ export default function RecentProjectsApp() {
         const pathKey = msg.fsPath as string;
         const children = (msg.children as DirChild[]) || [];
         const focusOnly = !!msg.focusOnly;
-        const activeFocusRootPath = focusRootPathRef.current;
+        const suspendedFocusState = searchReturnStateRef.current;
+        const activeFocusRootPath = isFocusModeRef.current
+          ? focusRootPathRef.current
+          : suspendedFocusState?.isFocusMode
+            ? suspendedFocusState.focusRootPath
+            : '';
 
         setLoadingPaths((prev) => {
           const n = new Set(prev);
@@ -1462,13 +1476,13 @@ export default function RecentProjectsApp() {
         });
 
         /**
-         * focusOnly 结果只在仍处于对应专注模式时写入。
+         * 临时进入内容搜索时，仍接收上一层专注树的目录结果。
          * 这里必须读 ref，而不是 effect 闭包里的旧 isFocusMode / focusRootPath：
          * 打开项目自动进入专注模式时，readFocusDir 常在 setState 提交前返回，
          * 旧闭包会把结果丢掉，界面就会一直停在「正在读取目录...」。
          */
         if (focusOnly) {
-          if (!isFocusModeRef.current || !activeFocusRootPath || !isPathInside(pathKey, activeFocusRootPath)) {
+          if (!activeFocusRootPath || !isPathInside(pathKey, activeFocusRootPath)) {
             return;
           }
 
@@ -4055,6 +4069,21 @@ export default function RecentProjectsApp() {
       setFolderSearchError('');
       setIsSearchingFolder(false);
       setCurrentActiveMatch(0);
+
+      if (searchReturnState.isFocusMode && searchReturnState.focusRootPath) {
+        const rootPath = searchReturnState.focusRootPath;
+        const missingPaths = Array.from(new Set([rootPath, ...expandedPathsRef.current])).filter(
+          (pathValue) => isPathInside(pathValue, rootPath) && !dirChildrenRef.current[pathValue],
+        );
+
+        if (missingPaths.length > 0) {
+          setLoadingPaths((prev) => new Set([...prev, ...missingPaths]));
+          missingPaths.forEach((pathValue) => {
+            requestReadDir(pathValue, searchReturnState.focusRootName || getProjectNameByPath(pathValue), true);
+          });
+        }
+      }
+
       revealCurrentActiveTreeItem();
       return;
     }

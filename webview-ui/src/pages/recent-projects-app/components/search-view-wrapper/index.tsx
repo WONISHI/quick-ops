@@ -1640,7 +1640,7 @@ export default function SearchViewWrapper(props: SearchViewWrapperComponentProps
         <Scrollbar
           ref={resultScrollbarRef}
           className={styles['search-results-container']}
-          viewClassName={styles['search-results-view']}
+          viewClassName={`${styles['search-results-view']} ${focusMode && !folderSearchQuery.trim() ? styles['focus-results-view'] : ''}`}
           onScroll={({ scrollTop }) => {
             resultScrollTopRef.current = scrollTop;
             scheduleStickyTreeNavigationUpdate();

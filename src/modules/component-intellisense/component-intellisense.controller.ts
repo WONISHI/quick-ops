@@ -18,11 +18,14 @@ export class ComponentIntellisenseController implements OnModuleInit {
   ) {}
 
   public async onModuleInit(): Promise<void> {
-    await this.componentIntellisenseService.init();
-
     this.registerProviders();
     this.registerCommands();
     this.registerListeners();
+
+    // 补全数据在后台预热，命令和其余模块无需等待资源文件读取。
+    void this.componentIntellisenseService.init().catch((error) => {
+      console.error('[ComponentIntellisense] initialization failed:', error);
+    });
   }
 
   public dispose(): void {
@@ -43,6 +46,7 @@ export class ComponentIntellisenseController implements OnModuleInit {
   private registerCommands(): void {
     this.extensionContextProvider.register(
       vscode.commands.registerCommand('quick-ops.exportSnippets', async () => {
+        await this.componentIntellisenseService.init();
         await this.componentIntellisenseService.exportSnippetsToWorkspace();
       }),
     );
